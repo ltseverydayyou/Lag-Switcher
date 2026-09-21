@@ -36,11 +36,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view android-v1.0.1 >/dev/null 2>&1; then
-            gh release upload android-v1.0.1 VyperiaLagSwitch-Android.apk --clobber
+          if gh release view android-v1.1.0 >/dev/null 2>&1; then
+            gh release upload android-v1.1.0 VyperiaLagSwitch-Android.apk --clobber
           else
-            gh release create android-v1.0.1 VyperiaLagSwitch-Android.apk \
+            gh release create android-v1.1.0 VyperiaLagSwitch-Android.apk \
               --target "$GITHUB_SHA" \
-              --title "Android v1.0.1" \
-              --notes "Android v1.0.1 fixes the missing launcher icon, makes the floating overlay request Android VPN permission when needed, clamps the draggable overlay inside the current screen in portrait and landscape, and renders installed app icons in the Target selector. Includes whole-system/per-app packet blackholing, anti-timeout cycling, pause/reactivation controls, overlay customization, and notification quick toggle."
+              --title "Android v1.1.0" \
+              --notes "Android v1.1.0 expands floating-button customization with adjustable opacity, text size and color, ON/OFF colors, corner roundness, horizontal and vertical padding, border thickness and color, plus a quick floating editor that can be opened by long-pressing the button without returning to the main app. Existing dragging, frozen position, compact mode, per-app/whole-system targeting, anti-timeout cycling, and notification controls remain available."
           fi
