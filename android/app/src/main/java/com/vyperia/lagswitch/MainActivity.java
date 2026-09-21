@@ -59,6 +59,8 @@ public class MainActivity extends Activity {
     private Spinner onColorSpinner;
     private Spinner offColorSpinner;
     private Spinner initialPositionSpinner;
+    private Spinner textColorSpinner;
+    private Spinner borderColorSpinner;
     private CheckBox antiTimeout;
     private CheckBox reactivate;
     private CheckBox compactOverlay;
@@ -67,6 +69,11 @@ public class MainActivity extends Activity {
     private TextView activeTimeLabel;
     private TextView pauseTimeLabel;
     private TextView overlaySizeLabel;
+    private TextView overlayOpacityLabel;
+    private TextView overlayRadiusLabel;
+    private TextView overlayPaddingXLabel;
+    private TextView overlayPaddingYLabel;
+    private TextView overlayBorderLabel;
     private boolean pendingToggle;
 
     private final BroadcastReceiver stateReceiver = new BroadcastReceiver() {
@@ -237,6 +244,7 @@ public class MainActivity extends Activity {
         transparentOverlay = checkbox("Transparent floating button");
         transparentOverlay.setOnCheckedChangeListener((b, checked) -> {
             prefs.edit().putBoolean("overlay_transparent", checked).apply();
+            if (checked) prefs.edit().putInt("overlay_opacity", 35).apply();
             sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
         });
         overlayCard.addView(transparentOverlay);
@@ -259,6 +267,81 @@ public class MainActivity extends Activity {
             sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
         }));
         overlayCard.addView(sizeSeek);
+
+        overlayOpacityLabel = text("Button opacity", 14, TEXT);
+        overlayCard.addView(overlayOpacityLabel);
+        SeekBar opacitySeek = seek(20, 100);
+        opacitySeek.setProgress(prefs.getInt("overlay_opacity", prefs.getBoolean("overlay_transparent", false) ? 35 : 100));
+        opacitySeek.setOnSeekBarChangeListener(simpleSeek(progress -> {
+            int value = Math.max(20, progress);
+            prefs.edit().putInt("overlay_opacity", value).putBoolean("overlay_transparent", value <= 35).apply();
+            transparentOverlay.setChecked(value <= 35);
+            overlayOpacityLabel.setText("Button opacity: " + value + "%");
+            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+        }));
+        overlayCard.addView(opacitySeek);
+
+        overlayRadiusLabel = text("Corner roundness", 14, TEXT);
+        overlayCard.addView(overlayRadiusLabel);
+        SeekBar radiusSeek = seek(0, 40);
+        radiusSeek.setProgress(prefs.getInt("overlay_corner_radius", 14));
+        radiusSeek.setOnSeekBarChangeListener(simpleSeek(progress -> {
+            prefs.edit().putInt("overlay_corner_radius", progress).apply();
+            overlayRadiusLabel.setText("Corner roundness: " + progress + "dp");
+            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+        }));
+        overlayCard.addView(radiusSeek);
+
+        overlayPaddingXLabel = text("Horizontal padding", 14, TEXT);
+        overlayCard.addView(overlayPaddingXLabel);
+        SeekBar padXSeek = seek(0, 40);
+        padXSeek.setProgress(prefs.getInt("overlay_padding_x", 14));
+        padXSeek.setOnSeekBarChangeListener(simpleSeek(progress -> {
+            prefs.edit().putInt("overlay_padding_x", progress).apply();
+            overlayPaddingXLabel.setText("Horizontal padding: " + progress + "dp");
+            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+        }));
+        overlayCard.addView(padXSeek);
+
+        overlayPaddingYLabel = text("Vertical padding", 14, TEXT);
+        overlayCard.addView(overlayPaddingYLabel);
+        SeekBar padYSeek = seek(0, 28);
+        padYSeek.setProgress(prefs.getInt("overlay_padding_y", 8));
+        padYSeek.setOnSeekBarChangeListener(simpleSeek(progress -> {
+            prefs.edit().putInt("overlay_padding_y", progress).apply();
+            overlayPaddingYLabel.setText("Vertical padding: " + progress + "dp");
+            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+        }));
+        overlayCard.addView(padYSeek);
+
+        overlayCard.addView(text("Text color", 14, TEXT));
+        textColorSpinner = spinner();
+        textColorSpinner.setAdapter(simpleAdapter(LagSwitchService.COLOR_NAMES));
+        textColorSpinner.setOnItemSelectedListener(new SimpleItemSelectedListener(position -> {
+            prefs.edit().putString("overlay_text_color", LagSwitchService.COLOR_NAMES[position]).apply();
+            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+        }));
+        overlayCard.addView(textColorSpinner, matchWrap(dp(48), dp(8)));
+
+        overlayBorderLabel = text("Border thickness", 14, TEXT);
+        overlayCard.addView(overlayBorderLabel);
+        SeekBar borderSeek = seek(0, 8);
+        borderSeek.setProgress(prefs.getInt("overlay_border_width", 0));
+        borderSeek.setOnSeekBarChangeListener(simpleSeek(progress -> {
+            prefs.edit().putInt("overlay_border_width", progress).apply();
+            overlayBorderLabel.setText("Border thickness: " + progress + "dp");
+            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+        }));
+        overlayCard.addView(borderSeek);
+
+        overlayCard.addView(text("Border color", 14, TEXT));
+        borderColorSpinner = spinner();
+        borderColorSpinner.setAdapter(simpleAdapter(LagSwitchService.COLOR_NAMES));
+        borderColorSpinner.setOnItemSelectedListener(new SimpleItemSelectedListener(position -> {
+            prefs.edit().putString("overlay_border_color", LagSwitchService.COLOR_NAMES[position]).apply();
+            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+        }));
+        overlayCard.addView(borderColorSpinner, matchWrap(dp(48), dp(8)));
 
         overlayCard.addView(text("Initial overlay position", 14, TEXT));
         initialPositionSpinner = spinner();
@@ -288,7 +371,7 @@ public class MainActivity extends Activity {
             sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
         }));
 
-        TextView hint = text("Tap the floating button to toggle. Drag it anywhere unless its position is frozen. Long-press it to reopen this screen.", 13, MUTED);
+        TextView hint = text("Tap to toggle. Drag it anywhere unless frozen. Long-press it to open the floating quick editor without leaving your current app.", 13, MUTED);
         hint.setPadding(0, dp(10), 0, 0);
         overlayCard.addView(hint);
         root.addView(overlayCard, fullWidth(dp(12)));
@@ -313,6 +396,13 @@ public class MainActivity extends Activity {
         activeTimeLabel.setText(String.format(Locale.US, "Active time: %.1fs", active));
         pauseTimeLabel.setText(String.format(Locale.US, "Pause time: %.1fs", pause));
         overlaySizeLabel.setText("Overlay text size: " + prefs.getInt("overlay_text_size", 18) + "sp");
+        overlayOpacityLabel.setText("Button opacity: " + prefs.getInt("overlay_opacity", prefs.getBoolean("overlay_transparent", false) ? 35 : 100) + "%");
+        overlayRadiusLabel.setText("Corner roundness: " + prefs.getInt("overlay_corner_radius", 14) + "dp");
+        overlayPaddingXLabel.setText("Horizontal padding: " + prefs.getInt("overlay_padding_x", 14) + "dp");
+        overlayPaddingYLabel.setText("Vertical padding: " + prefs.getInt("overlay_padding_y", 8) + "dp");
+        overlayBorderLabel.setText("Border thickness: " + prefs.getInt("overlay_border_width", 0) + "dp");
+        setSpinnerSelection(textColorSpinner, LagSwitchService.COLOR_NAMES, prefs.getString("overlay_text_color", "White"));
+        setSpinnerSelection(borderColorSpinner, LagSwitchService.COLOR_NAMES, prefs.getString("overlay_border_color", "White"));
         setSpinnerSelection(initialPositionSpinner, new String[]{"Top Center", "Top Left", "Top Right", "Bottom Center", "Bottom Left", "Bottom Right"}, prefs.getString("overlay_initial_position", "Top Center"));
         setSpinnerSelection(onColorSpinner, LagSwitchService.COLOR_NAMES, prefs.getString("overlay_on_color", "Green"));
         setSpinnerSelection(offColorSpinner, LagSwitchService.COLOR_NAMES, prefs.getString("overlay_off_color", "Red"));

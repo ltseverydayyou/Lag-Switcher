@@ -10,6 +10,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Handler;
@@ -24,6 +25,7 @@ import android.view.WindowManager;
 import android.view.WindowMetrics;
 import android.util.DisplayMetrics;
 import android.widget.Button;
+import android.widget.LinearLayout;
 
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -52,6 +54,8 @@ public class LagSwitchService extends VpnService {
     private WindowManager windowManager;
     private Button overlay;
     private WindowManager.LayoutParams overlayParams;
+    private LinearLayout overlayEditor;
+    private WindowManager.LayoutParams editorParams;
 
     private final Runnable activeTimeout = new Runnable() {
         @Override
@@ -292,8 +296,6 @@ public class LagSwitchService extends VpnService {
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
         overlay = new Button(this);
         overlay.setAllCaps(false);
-        overlay.setTextColor(Color.WHITE);
-        overlay.setPadding(dp(14), dp(8), dp(14), dp(8));
 
         overlayParams = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -341,9 +343,7 @@ public class LagSwitchService extends VpnService {
                         if (moved) {
                             prefs.edit().putInt("overlay_x", overlayParams.x).putInt("overlay_y", overlayParams.y).apply();
                         } else if (held >= 650) {
-                            Intent open = new Intent(LagSwitchService.this, MainActivity.class)
-                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-                            startActivity(open);
+                            toggleOverlayEditor();
                         } else {
                             requestToggleFromOverlay();
                         }
@@ -396,16 +396,99 @@ public class LagSwitchService extends VpnService {
         }
         overlay.setText(text);
         overlay.setTextSize(prefs.getInt("overlay_text_size", 18));
+        overlay.setTextColor(colorFor(prefs.getString("overlay_text_color", "White")));
+        int padX = prefs.getInt("overlay_padding_x", 14);
+        int padY = prefs.getInt("overlay_padding_y", 8);
+        overlay.setPadding(dp(padX), dp(padY), dp(padX), dp(padY));
         String colorName = tunnelActive ? prefs.getString("overlay_on_color", "Green") : prefs.getString("overlay_off_color", "Red");
         if (paused) colorName = "Yellow";
-        int backgroundColor = colorFor(colorName);
-        if (prefs.getBoolean("overlay_transparent", false)) {
-            backgroundColor = Color.argb(90, Color.red(backgroundColor), Color.green(backgroundColor), Color.blue(backgroundColor));
-        }
-        overlay.setBackgroundTintList(android.content.res.ColorStateList.valueOf(backgroundColor));
+        int baseColor = colorFor(colorName);
+        int opacity = Math.max(20, Math.min(100, prefs.getInt("overlay_opacity", prefs.getBoolean("overlay_transparent", false) ? 35 : 100)));
+        int backgroundColor = Color.argb(Math.round(255f * opacity / 100f), Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor));
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(backgroundColor);
+        background.setCornerRadius(dp(prefs.getInt("overlay_corner_radius", 14)));
+        int borderWidth = Math.max(0, prefs.getInt("overlay_border_width", 0));
+        if (borderWidth > 0) background.setStroke(dp(borderWidth), colorFor(prefs.getString("overlay_border_color", "White")));
+        overlay.setBackground(background);
         if (windowManager != null && overlayParams != null) {
             overlay.post(this::clampOverlayToScreen);
         }
+    }
+
+    private void toggleOverlayEditor() {
+        if (overlayEditor != null) {
+            removeOverlayEditor();
+            return;
+        }
+        if (windowManager == null || !Settings.canDrawOverlays(this)) return;
+
+        overlayEditor = new LinearLayout(this);
+        overlayEditor.setOrientation(LinearLayout.VERTICAL);
+        overlayEditor.setPadding(dp(10), dp(10), dp(10), dp(10));
+        GradientDrawable panel = new GradientDrawable();
+        panel.setColor(Color.argb(238, 24, 18, 31));
+        panel.setCornerRadius(dp(16));
+        panel.setStroke(dp(1), Color.rgb(168, 85, 247));
+        overlayEditor.setBackground(panel);
+
+        overlayEditor.addView(editorButton("Text -", () -> adjustIntPref("overlay_text_size", -1, 12, 36)));
+        overlayEditor.addView(editorButton("Text +", () -> adjustIntPref("overlay_text_size", 1, 12, 36)));
+        overlayEditor.addView(editorButton("Opacity -", () -> adjustIntPref("overlay_opacity", -10, 20, 100)));
+        overlayEditor.addView(editorButton("Opacity +", () -> adjustIntPref("overlay_opacity", 10, 20, 100)));
+        overlayEditor.addView(editorButton("Roundness -", () -> adjustIntPref("overlay_corner_radius", -4, 0, 40)));
+        overlayEditor.addView(editorButton("Roundness +", () -> adjustIntPref("overlay_corner_radius", 4, 0, 40)));
+        overlayEditor.addView(editorButton("Cycle ON color", () -> cycleColorPref("overlay_on_color", "Green")));
+        overlayEditor.addView(editorButton("Cycle OFF color", () -> cycleColorPref("overlay_off_color", "Red")));
+        overlayEditor.addView(editorButton("Cycle text color", () -> cycleColorPref("overlay_text_color", "White")));
+        overlayEditor.addView(editorButton("Open full settings", () -> {
+            removeOverlayEditor();
+            Intent open = new Intent(LagSwitchService.this, MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(open);
+        }));
+        overlayEditor.addView(editorButton("Close", this::removeOverlayEditor));
+
+        editorParams = new WindowManager.LayoutParams(
+                dp(190), WindowManager.LayoutParams.WRAP_CONTENT,
+                Build.VERSION.SDK_INT >= 26 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY : WindowManager.LayoutParams.TYPE_PHONE,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+        editorParams.gravity = Gravity.TOP | Gravity.START;
+        editorParams.x = overlayParams == null ? dp(16) : overlayParams.x;
+        editorParams.y = overlayParams == null ? dp(120) : overlayParams.y + dp(60);
+        try { windowManager.addView(overlayEditor, editorParams); } catch (Exception e) { overlayEditor = null; editorParams = null; }
+    }
+
+    private Button editorButton(String label, Runnable action) {
+        Button button = new Button(this);
+        button.setAllCaps(false);
+        button.setText(label);
+        button.setTextColor(Color.WHITE);
+        button.setTextSize(13);
+        button.setOnClickListener(v -> action.run());
+        return button;
+    }
+
+    private void adjustIntPref(String key, int delta, int min, int max) {
+        int value = Math.max(min, Math.min(max, prefs.getInt(key, min) + delta));
+        prefs.edit().putInt(key, value).putBoolean("overlay_transparent", "overlay_opacity".equals(key) && value <= 35).apply();
+        updateOverlay();
+    }
+
+    private void cycleColorPref(String key, String fallback) {
+        String current = prefs.getString(key, fallback);
+        int index = 0;
+        for (int i = 0; i < COLOR_NAMES.length; i++) if (COLOR_NAMES[i].equalsIgnoreCase(current)) { index = i; break; }
+        prefs.edit().putString(key, COLOR_NAMES[(index + 1) % COLOR_NAMES.length]).apply();
+        updateOverlay();
+    }
+
+    private void removeOverlayEditor() {
+        if (overlayEditor != null && windowManager != null) {
+            try { windowManager.removeView(overlayEditor); } catch (Exception ignored) {}
+        }
+        overlayEditor = null;
+        editorParams = null;
     }
 
     private void requestToggleFromOverlay() {
@@ -450,6 +533,7 @@ public class LagSwitchService extends VpnService {
     }
 
     private void removeOverlay() {
+        removeOverlayEditor();
         if (overlay != null && windowManager != null) {
             try { windowManager.removeView(overlay); } catch (Exception ignored) {}
         }
