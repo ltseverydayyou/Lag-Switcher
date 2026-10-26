@@ -1,6 +1,7 @@
 package com.vyperia.lagswitch;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -10,6 +11,7 @@ import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.net.VpnService;
 import android.net.Uri;
@@ -98,6 +100,7 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    @SuppressLint("UnspecifiedRegisterReceiverFlag")
     protected void onStart() {
         super.onStart();
         IntentFilter filter = new IntentFilter(LagSwitchService.ACTION_STATE);
@@ -155,7 +158,7 @@ public class MainActivity extends Activity {
         scroll.addView(root);
 
         TextView title = text("Vyperia Lag Switch", 28, TEXT);
-        title.setTypeface(title.getTypeface(), 1);
+        title.setTypeface(title.getTypeface(), Typeface.BOLD);
         root.addView(title);
         TextView subtitle = text("Android VPN-based app or system connection toggle", 14, MUTED);
         subtitle.setPadding(0, dp(2), 0, dp(18));
@@ -163,7 +166,7 @@ public class MainActivity extends Activity {
 
         LinearLayout statusCard = card();
         status = text("Lag Switch Off", 22, OFF);
-        status.setTypeface(status.getTypeface(), 1);
+        status.setTypeface(status.getTypeface(), Typeface.BOLD);
         status.setGravity(Gravity.CENTER_HORIZONTAL);
         statusCard.addView(status);
         toggle = button("Turn On");
@@ -545,7 +548,7 @@ public class MainActivity extends Activity {
 
     private TextView sectionTitle(String value) {
         TextView t = text(value, 18, TEXT);
-        t.setTypeface(t.getTypeface(), 1);
+        t.setTypeface(t.getTypeface(), Typeface.BOLD);
         t.setPadding(0, 0, 0, dp(10));
         return t;
     }
