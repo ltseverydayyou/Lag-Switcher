@@ -61,6 +61,8 @@ It uses Android's local `VpnService` as a packet blackhole rather than disabling
 - Overlay size, initial position, and ON/OFF colors
 - Foreground notification with a quick toggle
 - No root required
+- Diagnostics with saved crash causes, VPN startup failures, device checks and recent events
+- Copyable reports, text export and ZIP export with available Android crash/ANR traces
 
 Android only allows one ordinary `VpnService` at a time, so the non-root build cannot run alongside another VPN app.
 
@@ -68,7 +70,17 @@ Android only allows one ordinary `VpnService` at a time, so the non-root build c
 
 ```bash
 cd android
-gradle :app:assembleRelease
+gradle :app:assembleRelease :app:lintRelease :app:testDebugUnitTest
 ```
 
-The GitHub Actions workflow builds the APK on Android source changes. Running the workflow manually publishes the reproducible APK to the `android-v1.0.0` GitHub release.
+Use JDK 17 and Gradle 8.9 with Android SDK 35. The release APK is written to `android/app/build/outputs/apk/release/app-release.apk`.
+
+### Reporting a crash or VPN problem
+
+Open **Diagnostics** after restarting the app, then use **Export diagnostic ZIP** and attach that file to the bug report. It includes the deepest exception, stack trace, last operation, app/device versions, VPN and overlay permission checks, recent service events, and Android process exit information when supported. Java crashes are recorded before Android handles the crash. Android 11+ exit records can also identify native crashes, ANRs, memory kills and other system stops; available native/ANR traces are included in the ZIP.
+
+The app keeps the five most recent Java crash reports, five handled error reports, three system traces and a bounded event log. Successful retries preserve saved reports. Reports stay in the app's local, non-backed-up storage and are only shared when the user copies or exports them. Diagnostics does not collect packet contents or account credentials.
+
+Android v1.1.1 also handles rejected VPN creation, lost VPN permission, removed target apps, floating-window display failures, and rapid tunnel replacement. Appearance changes no longer restart the VPN, and the target-app list loads in the background with a bounded cache of small icons.
+
+Release builds currently use the configured local debug keystore. Keep that keystore stable and backed up to allow APK upgrades; a different signing key cannot update an existing installation.

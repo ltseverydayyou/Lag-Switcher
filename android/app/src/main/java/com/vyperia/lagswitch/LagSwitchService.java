@@ -10,6 +10,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
+import android.hardware.display.DisplayManager;
 import android.graphics.drawable.GradientDrawable;
 import android.net.VpnService;
 import android.os.Build;
@@ -18,6 +19,11 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.Settings;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructPollfd;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -36,6 +42,7 @@ public class LagSwitchService extends VpnService {
     public static final String ACTION_ENABLE_OVERLAY = "com.vyperia.lagswitch.ENABLE_OVERLAY";
     public static final String ACTION_DISABLE_OVERLAY = "com.vyperia.lagswitch.DISABLE_OVERLAY";
     public static final String ACTION_RELOAD = "com.vyperia.lagswitch.RELOAD";
+    public static final String ACTION_STYLE = "com.vyperia.lagswitch.STYLE";
     public static final String ACTION_STATE = "com.vyperia.lagswitch.STATE";
     public static final String[] COLOR_NAMES = {"Green", "Red", "Purple", "Blue", "Cyan", "Orange", "Yellow", "Pink", "White", "Gray"};
 
@@ -45,9 +52,9 @@ public class LagSwitchService extends VpnService {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
-    private ParcelFileDescriptor tun;
-    private Thread discardThread;
-    private volatile boolean discardRunning;
+    private Tunnel tunnel;
+    private boolean ready;
+    private Context uiCtx;
     private boolean requestedActive;
     private boolean tunnelActive;
     private boolean paused;
@@ -103,10 +110,20 @@ public class LagSwitchService extends VpnService {
     @Override
     public void onCreate() {
         super.onCreate();
+        Errors.init(this);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        prefs.edit().putBoolean("runtime_service", true).apply();
-        createChannel();
-        startForeground(NOTIFICATION_ID, buildNotification());
+        Errors.event(this, "Service creation and foreground promotion");
+        try {
+            createChannel();
+            startForeground(NOTIFICATION_ID, buildNotification());
+            ready = true;
+        } catch (RuntimeException e) {
+            Errors.report(this, "Android could not start the lag-switch service. Reopen the app and try again.", e);
+            broadcastState();
+            stopSelf();
+            return;
+        }
+        broadcastState();
         if (prefs.getBoolean("overlay_enabled", false) && Settings.canDrawOverlays(this)) {
             showOverlay();
         }
@@ -120,8 +137,9 @@ public class LagSwitchService extends VpnService {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        startForeground(NOTIFICATION_ID, buildNotification());
+        if (!ready) return START_NOT_STICKY;
         String action = intent == null ? null : intent.getAction();
+        Errors.event(this, "Service action: " + action);
         if (ACTION_TOGGLE.equals(action)) {
             toggleRequestedState();
         } else if (ACTION_ENABLE_OVERLAY.equals(action)) {
@@ -134,6 +152,9 @@ public class LagSwitchService extends VpnService {
             maybeStop();
         } else if (ACTION_RELOAD.equals(action)) {
             reloadSettings();
+        } else if (ACTION_STYLE.equals(action)) {
+            reloadOverlay();
+            maybeStop();
         }
         broadcastState();
         updateNotification();
@@ -142,9 +163,14 @@ public class LagSwitchService extends VpnService {
 
     @Override
     public void onDestroy() {
-        cancelCycle();
+        Errors.event(this, "Service destroyed");
+        handler.removeCallbacksAndMessages(null);
+        requestedActive = false;
+        paused = false;
+        ready = false;
         closeTunnel();
         removeOverlay();
+        broadcastState();
         prefs.edit()
                 .putBoolean("runtime_service", false)
                 .putBoolean("runtime_requested", false)
@@ -156,8 +182,11 @@ public class LagSwitchService extends VpnService {
 
     @Override
     public void onRevoke() {
-        stopRequestedState();
-        super.onRevoke();
+        handler.post(() -> {
+            Errors.event(this, "VPN revoked by Android");
+            stopRequestedState();
+            stopSelf();
+        });
     }
 
     @Override
@@ -170,6 +199,8 @@ public class LagSwitchService extends VpnService {
     }
 
     private void startRequestedState() {
+        Errors.clear(this);
+        Errors.event(this, "VPN enable requested");
         cancelCycle();
         requestedActive = true;
         paused = false;
@@ -182,9 +213,11 @@ public class LagSwitchService extends VpnService {
         broadcastState();
         updateOverlay();
         updateNotification();
+        maybeStop();
     }
 
     private void stopRequestedState() {
+        Errors.event(this, "VPN disable requested");
         requestedActive = false;
         paused = false;
         cancelCycle();
@@ -195,7 +228,7 @@ public class LagSwitchService extends VpnService {
         maybeStop();
     }
 
-    private void reloadSettings() {
+    private void reloadOverlay() {
         if (prefs.getBoolean("overlay_enabled", false) && Settings.canDrawOverlays(this)) {
             if (overlay == null) showOverlay();
             applyInitialOverlayPositionIfUnset();
@@ -203,13 +236,24 @@ public class LagSwitchService extends VpnService {
         } else {
             removeOverlay();
         }
+    }
+
+    private void reloadSettings() {
+        reloadOverlay();
         if (requestedActive) {
             cancelCycle();
             if (!paused) {
                 closeTunnel();
                 if (!openTunnel()) requestedActive = false;
             }
-            if (requestedActive && !paused) scheduleActiveTimeout();
+            if (requestedActive) {
+                if (paused) {
+                    long pauseMs = Math.max(100L, Math.round(prefs.getFloat("pause_time", 0.2f) * 1000f));
+                    handler.postDelayed(pauseFinished, pauseMs);
+                } else {
+                    scheduleActiveTimeout();
+                }
+            }
         }
         broadcastState();
         updateNotification();
@@ -218,64 +262,110 @@ public class LagSwitchService extends VpnService {
 
     private boolean openTunnel() {
         closeTunnel();
-        if (VpnService.prepare(this) != null) return false;
-        Builder builder = new Builder()
-                .setSession("Vyperia Lag Switch")
-                .setMtu(1500)
-                .addAddress("10.254.0.1", 32)
-                .addRoute("0.0.0.0", 0);
         try {
-            builder.addAddress("fd00:56:79::1", 128).addRoute("::", 0);
-        } catch (Exception ignored) {
-        }
-        String target = prefs.getString("target_package", "");
-        try {
+            Errors.event(this, "Checking VPN permission");
+            if (VpnService.prepare(this) != null) {
+                Errors.report(this, "VPN permission is required. Open the app and tap Turn On to allow it.", null);
+                return false;
+            }
+            Errors.event(this, "Configuring VPN addresses and routes");
+            Builder builder = new Builder()
+                    .setSession("Vyperia Lag Switch")
+                    .setMtu(1500)
+                    .addAddress("10.254.0.1", 32)
+                    .addRoute("0.0.0.0", 0)
+                    .addAddress("fd00:56:79::1", 128)
+                    .addRoute("::", 0)
+                    .setBlocking(false);
+            Errors.event(this, "Configuring VPN target application");
+            String target = prefs.getString("target_package", "");
             if (target != null && !target.isEmpty()) {
                 builder.addAllowedApplication(target);
             } else {
                 builder.addDisallowedApplication(getPackageName());
             }
-        } catch (Exception ignored) {
+            if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false);
+            Errors.event(this, "Establishing VPN interface");
+            ParcelFileDescriptor fd = builder.establish();
+            if (fd == null) {
+                Errors.report(this, "Android did not create the VPN. Check VPN permission and any always-on VPN settings.", null);
+                return false;
+            }
+            tunnel = new Tunnel(fd);
+            startDiscardLoop(tunnel);
+            tunnelActive = true;
+            Errors.event(this, "VPN active; packet reader started");
+            return true;
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+            Errors.report(this, "The selected app is no longer installed. Refresh Apps and select it again.", e);
+        } catch (RuntimeException e) {
+            Errors.report(this, "Android could not enable the VPN. Check VPN permission and any always-on VPN settings.", e);
         }
-        if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false);
-        tun = builder.establish();
-        if (tun == null) return false;
-        tunnelActive = true;
-        startDiscardLoop(tun);
-        return true;
+        closeTunnel();
+        return false;
     }
 
-    private void startDiscardLoop(ParcelFileDescriptor fd) {
-        discardRunning = true;
-        discardThread = new Thread(() -> {
+    private void startDiscardLoop(Tunnel cur) {
+        cur.thread = new Thread(() -> {
             byte[] buffer = new byte[32767];
-            try (FileInputStream input = new FileInputStream(fd.getFileDescriptor())) {
-                while (discardRunning) {
-                    int read = input.read(buffer);
-                    if (read < 0) break;
+            StructPollfd poll = new StructPollfd();
+            poll.events = (short) OsConstants.POLLIN;
+            try (FileInputStream input = new FileInputStream(cur.fd.getFileDescriptor())) {
+                poll.fd = cur.fd.getFileDescriptor();
+                while (cur.running) {
+                    Os.poll(new StructPollfd[]{poll}, 200);
+                    if (!cur.running) break;
+                    if ((poll.revents & (OsConstants.POLLERR | OsConstants.POLLHUP | OsConstants.POLLNVAL)) != 0) {
+                        throw new IOException("VPN packet interface closed");
+                    }
+                    if ((poll.revents & OsConstants.POLLIN) != 0 && input.read(buffer) < 0) {
+                        throw new IOException("VPN packet interface ended");
+                    }
                 }
-            } catch (IOException ignored) {
+            } catch (IOException | ErrnoException | RuntimeException e) {
+                if (cur.running) {
+                    handler.post(() -> {
+                        if (tunnel != cur) return;
+                        Errors.report(this, "The VPN stopped reading packets. Tap Turn On to retry.", e);
+                        stopRequestedState();
+                    });
+                }
             } finally {
-                discardRunning = false;
+                cur.running = false;
+                closeFd(cur.fd);
             }
         }, "VyperiaPacketDropper");
-        discardThread.start();
+        cur.thread.start();
     }
 
     private void closeTunnel() {
         tunnelActive = false;
-        discardRunning = false;
-        ParcelFileDescriptor current = tun;
-        tun = null;
-        if (current != null) {
+        Tunnel cur = tunnel;
+        tunnel = null;
+        if (cur == null) return;
+        Errors.event(this, "Closing VPN interface and packet reader");
+        cur.running = false;
+        closeFd(cur.fd);
+        if (cur.thread != null) cur.thread.interrupt();
+    }
+
+    private static void closeFd(ParcelFileDescriptor fd) {
+        synchronized (fd) {
             try {
-                current.close();
+                fd.close();
             } catch (IOException ignored) {
             }
         }
-        Thread thread = discardThread;
-        discardThread = null;
-        if (thread != null) thread.interrupt();
+    }
+
+    private static final class Tunnel {
+        final ParcelFileDescriptor fd;
+        volatile boolean running = true;
+        Thread thread;
+
+        Tunnel(ParcelFileDescriptor fd) {
+            this.fd = fd;
+        }
     }
 
     private void scheduleActiveTimeout() {
@@ -293,8 +383,24 @@ public class LagSwitchService extends VpnService {
 
     private void showOverlay() {
         if (overlay != null || !Settings.canDrawOverlays(this)) return;
-        windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
-        overlay = new Button(this);
+        Errors.event(this, "Creating floating button window");
+        try {
+            uiCtx = this;
+            if (Build.VERSION.SDK_INT >= 30) {
+                DisplayManager displays = (DisplayManager) getSystemService(DISPLAY_SERVICE);
+                Display display = displays.getDisplay(Display.DEFAULT_DISPLAY);
+                if (display == null) throw new IllegalStateException("No display is available");
+                uiCtx = createDisplayContext(display).createWindowContext(
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null);
+            }
+            windowManager = (WindowManager) uiCtx.getSystemService(WINDOW_SERVICE);
+            overlay = new Button(uiCtx);
+        } catch (RuntimeException e) {
+            prefs.edit().putBoolean("overlay_enabled", false).apply();
+            Errors.report(this, "Android could not create the floating button. Check Display over other apps permission.", e);
+            maybeStop();
+            return;
+        }
         overlay.setAllCaps(false);
 
         overlayParams = new WindowManager.LayoutParams(
@@ -356,8 +462,12 @@ public class LagSwitchService extends VpnService {
         try {
             windowManager.addView(overlay, overlayParams);
             overlay.post(this::clampOverlayToScreen);
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
             overlay = null;
+            overlayParams = null;
+            prefs.edit().putBoolean("overlay_enabled", false).apply();
+            Errors.report(this, "Android could not show the floating button. Check Display over other apps permission.", e);
+            maybeStop();
         }
         updateOverlay();
     }
@@ -423,7 +533,7 @@ public class LagSwitchService extends VpnService {
         }
         if (windowManager == null || !Settings.canDrawOverlays(this)) return;
 
-        overlayEditor = new LinearLayout(this);
+        overlayEditor = new LinearLayout(uiCtx);
         overlayEditor.setOrientation(LinearLayout.VERTICAL);
         overlayEditor.setPadding(dp(10), dp(10), dp(10), dp(10));
         GradientDrawable panel = new GradientDrawable();
@@ -460,7 +570,7 @@ public class LagSwitchService extends VpnService {
     }
 
     private Button editorButton(String label, Runnable action) {
-        Button button = new Button(this);
+        Button button = new Button(uiCtx);
         button.setAllCaps(false);
         button.setText(label);
         button.setTextColor(Color.WHITE);
@@ -492,13 +602,22 @@ public class LagSwitchService extends VpnService {
     }
 
     private void requestToggleFromOverlay() {
-        Intent prepare = VpnService.prepare(this);
-        if (prepare != null) {
-            Intent permission = new Intent(this, VpnPermissionActivity.class)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
-            startActivity(permission);
-        } else {
-            toggleRequestedState();
+        if (requestedActive) {
+            stopRequestedState();
+            return;
+        }
+        try {
+            Intent prepare = VpnService.prepare(this);
+            if (prepare != null) {
+                Intent permission = new Intent(this, VpnPermissionActivity.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+                startActivity(permission);
+            } else {
+                toggleRequestedState();
+            }
+        } catch (RuntimeException e) {
+            Errors.report(this, "Android could not open VPN permission. Open the app and tap Turn On.", e);
+            broadcastState();
         }
     }
 
@@ -513,15 +632,22 @@ public class LagSwitchService extends VpnService {
         if (overlay == null || overlayParams == null || windowManager == null) return;
         int screenWidth;
         int screenHeight;
-        if (Build.VERSION.SDK_INT >= 30) {
-            WindowMetrics metrics = windowManager.getCurrentWindowMetrics();
-            screenWidth = metrics.getBounds().width();
-            screenHeight = metrics.getBounds().height();
-        } else {
-            DisplayMetrics metrics = new DisplayMetrics();
-            windowManager.getDefaultDisplay().getRealMetrics(metrics);
-            screenWidth = metrics.widthPixels;
-            screenHeight = metrics.heightPixels;
+        DisplayMetrics fallback = getResources().getDisplayMetrics();
+        screenWidth = fallback.widthPixels;
+        screenHeight = fallback.heightPixels;
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowMetrics metrics = windowManager.getCurrentWindowMetrics();
+                screenWidth = metrics.getBounds().width();
+                screenHeight = metrics.getBounds().height();
+            } else {
+                DisplayMetrics metrics = new DisplayMetrics();
+                windowManager.getDefaultDisplay().getRealMetrics(metrics);
+                screenWidth = metrics.widthPixels;
+                screenHeight = metrics.heightPixels;
+            }
+        } catch (RuntimeException e) {
+            android.util.Log.w("VyperiaLagSwitch", "Using fallback display bounds", e);
         }
         int width = overlay.getWidth() > 0 ? overlay.getWidth() : dp(120);
         int height = overlay.getHeight() > 0 ? overlay.getHeight() : dp(56);
@@ -546,7 +672,7 @@ public class LagSwitchService extends VpnService {
                 .putBoolean("runtime_requested", requestedActive)
                 .putBoolean("runtime_active", tunnelActive)
                 .putBoolean("runtime_paused", paused)
-                .putBoolean("runtime_service", true)
+                .putBoolean("runtime_service", ready)
                 .apply();
         Intent state = new Intent(ACTION_STATE)
                 .setPackage(getPackageName())
@@ -559,6 +685,7 @@ public class LagSwitchService extends VpnService {
     private void maybeStop() {
         boolean overlayEnabled = prefs.getBoolean("overlay_enabled", false) && Settings.canDrawOverlays(this);
         if (!requestedActive && !overlayEnabled) {
+            ready = false;
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
         }
@@ -575,12 +702,12 @@ public class LagSwitchService extends VpnService {
         Intent openIntent = new Intent(this, MainActivity.class);
         PendingIntent openPending = PendingIntent.getActivity(this, 1, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         PendingIntent togglePending;
-        if (!requestedActive && VpnService.prepare(this) != null) {
+        if (!requestedActive) {
             Intent permissionIntent = new Intent(this, VpnPermissionActivity.class);
             togglePending = PendingIntent.getActivity(this, 2, permissionIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         } else {
             Intent toggleIntent = new Intent(this, LagSwitchService.class).setAction(ACTION_TOGGLE);
-            togglePending = PendingIntent.getService(this, 2, toggleIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            togglePending = PendingIntent.getForegroundService(this, 2, toggleIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         }
         String target = prefs == null ? "Whole System" : prefs.getString("target_label", "Whole System");
         String state = paused ? "Cycle pause" : tunnelActive ? "Lag ON" : "Lag OFF";
@@ -595,8 +722,13 @@ public class LagSwitchService extends VpnService {
     }
 
     private void updateNotification() {
-        NotificationManager manager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        manager.notify(NOTIFICATION_ID, buildNotification());
+        if (!ready) return;
+        try {
+            NotificationManager manager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            manager.notify(NOTIFICATION_ID, buildNotification());
+        } catch (RuntimeException e) {
+            android.util.Log.w("VyperiaLagSwitch", "Could not update notification", e);
+        }
     }
 
     public static int colorFor(String name) {

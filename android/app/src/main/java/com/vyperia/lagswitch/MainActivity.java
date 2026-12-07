@@ -11,6 +11,10 @@ import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.drawable.BitmapDrawable;
+import android.util.LruCache;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.net.VpnService;
@@ -53,8 +57,15 @@ public class MainActivity extends Activity {
     private static final int OFF = Color.rgb(251, 113, 133);
 
     private final List<AppEntry> apps = new ArrayList<>();
+    private final java.util.concurrent.ExecutorService appWorker = java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final android.os.Handler settings = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable reload = () -> sendService(LagSwitchService.ACTION_RELOAD);
+    private final LruCache<String, Drawable> icons = new LruCache<>(24);
+    private int appReq;
+    private boolean loading = true;
     private SharedPreferences prefs;
     private TextView status;
+    private TextView errorText;
     private Button toggle;
     private Button overlayButton;
     private Spinner appSpinner;
@@ -92,10 +103,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Errors.init(this);
+        if (savedInstanceState != null) pendingToggle = savedInstanceState.getBoolean("pending_toggle", false);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         buildUi();
         loadApps();
         loadSettingsIntoUi();
+        loading = false;
         maybeRequestNotificationPermission();
     }
 
@@ -138,14 +152,27 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onSaveInstanceState(Bundle state) {
+        state.putBoolean("pending_toggle", pendingToggle);
+        super.onSaveInstanceState(state);
+    }
+
+    @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_OVERLAY && !Settings.canDrawOverlays(this)) {
+            prefs.edit().putBoolean("overlay_enabled", false).apply();
+            Errors.event(this, "Overlay permission denied or cancelled");
+        }
         if (requestCode == REQ_VPN && resultCode == RESULT_OK && pendingToggle) {
             pendingToggle = false;
+            Errors.event(this, "VPN permission granted");
             sendService(LagSwitchService.ACTION_TOGGLE);
         } else if (requestCode == REQ_VPN) {
             pendingToggle = false;
-            Toast.makeText(this, "VPN permission is required for the lag switch.", Toast.LENGTH_LONG).show();
+            Errors.event(this, "VPN permission denied or cancelled");
+            Errors.report(this, "VPN permission is required for the lag switch.", null);
+            updateStatus(false, false, false);
         }
     }
 
@@ -172,6 +199,13 @@ public class MainActivity extends Activity {
         toggle = button("Turn On");
         toggle.setOnClickListener(v -> requestToggle());
         statusCard.addView(toggle, matchWrap(dp(52), dp(10)));
+        errorText = text("", 13, OFF);
+        errorText.setTextIsSelectable(true);
+        errorText.setVisibility(View.GONE);
+        statusCard.addView(errorText, fullWidth(dp(8)));
+        Button copy = button("Diagnostics");
+        copy.setOnClickListener(v -> startActivity(new Intent(this, DiagnosticsActivity.class)));
+        statusCard.addView(copy, matchWrap(dp(42), 0));
         root.addView(statusCard, fullWidth(dp(12)));
 
         LinearLayout targetCard = card();
@@ -182,7 +216,6 @@ public class MainActivity extends Activity {
         refresh.setOnClickListener(v -> {
             saveTargetSelection();
             loadApps();
-            selectSavedTarget();
         });
         targetCard.addView(refresh, matchWrap(dp(46), dp(0)));
         TextView targetInfo = text("Whole System blocks traffic for every app. Selecting an app only blackholes that package through Android's VPN routing.", 13, MUTED);
@@ -195,11 +228,13 @@ public class MainActivity extends Activity {
         antiTimeout = checkbox("Anti-timeout cycle");
         reactivate = checkbox("Reactivate after pause");
         antiTimeout.setOnCheckedChangeListener((b, checked) -> {
+            if (loading) return;
             prefs.edit().putBoolean("anti_timeout", checked).apply();
             reactivate.setEnabled(checked);
             sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
         });
         reactivate.setOnCheckedChangeListener((b, checked) -> {
+            if (loading) return;
             prefs.edit().putBoolean("reactivate", checked).apply();
             sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
         });
@@ -239,23 +274,26 @@ public class MainActivity extends Activity {
 
         compactOverlay = checkbox("Compact overlay text");
         compactOverlay.setOnCheckedChangeListener((b, checked) -> {
+            if (loading) return;
             prefs.edit().putBoolean("overlay_compact", checked).apply();
-            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+            sendServiceIfRunning(LagSwitchService.ACTION_STYLE);
         });
         overlayCard.addView(compactOverlay);
 
         transparentOverlay = checkbox("Transparent floating button");
         transparentOverlay.setOnCheckedChangeListener((b, checked) -> {
+            if (loading || prefs.getBoolean("overlay_transparent", false) == checked) return;
             prefs.edit().putBoolean("overlay_transparent", checked).apply();
             if (checked) prefs.edit().putInt("overlay_opacity", 35).apply();
-            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+            sendServiceIfRunning(LagSwitchService.ACTION_STYLE);
         });
         overlayCard.addView(transparentOverlay);
 
         freezeOverlayPosition = checkbox("Freeze floating button position");
         freezeOverlayPosition.setOnCheckedChangeListener((b, checked) -> {
+            if (loading) return;
             prefs.edit().putBoolean("overlay_freeze_position", checked).apply();
-            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+            sendServiceIfRunning(LagSwitchService.ACTION_STYLE);
         });
         overlayCard.addView(freezeOverlayPosition);
 
@@ -267,7 +305,7 @@ public class MainActivity extends Activity {
             int value = Math.max(12, progress);
             prefs.edit().putInt("overlay_text_size", value).apply();
             overlaySizeLabel.setText("Overlay text size: " + value + "sp");
-            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+            sendServiceIfRunning(LagSwitchService.ACTION_STYLE);
         }));
         overlayCard.addView(sizeSeek);
 
@@ -280,7 +318,7 @@ public class MainActivity extends Activity {
             prefs.edit().putInt("overlay_opacity", value).putBoolean("overlay_transparent", value <= 35).apply();
             transparentOverlay.setChecked(value <= 35);
             overlayOpacityLabel.setText("Button opacity: " + value + "%");
-            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+            sendServiceIfRunning(LagSwitchService.ACTION_STYLE);
         }));
         overlayCard.addView(opacitySeek);
 
@@ -291,7 +329,7 @@ public class MainActivity extends Activity {
         radiusSeek.setOnSeekBarChangeListener(simpleSeek(progress -> {
             prefs.edit().putInt("overlay_corner_radius", progress).apply();
             overlayRadiusLabel.setText("Corner roundness: " + progress + "dp");
-            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+            sendServiceIfRunning(LagSwitchService.ACTION_STYLE);
         }));
         overlayCard.addView(radiusSeek);
 
@@ -302,7 +340,7 @@ public class MainActivity extends Activity {
         padXSeek.setOnSeekBarChangeListener(simpleSeek(progress -> {
             prefs.edit().putInt("overlay_padding_x", progress).apply();
             overlayPaddingXLabel.setText("Horizontal padding: " + progress + "dp");
-            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+            sendServiceIfRunning(LagSwitchService.ACTION_STYLE);
         }));
         overlayCard.addView(padXSeek);
 
@@ -313,7 +351,7 @@ public class MainActivity extends Activity {
         padYSeek.setOnSeekBarChangeListener(simpleSeek(progress -> {
             prefs.edit().putInt("overlay_padding_y", progress).apply();
             overlayPaddingYLabel.setText("Vertical padding: " + progress + "dp");
-            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+            sendServiceIfRunning(LagSwitchService.ACTION_STYLE);
         }));
         overlayCard.addView(padYSeek);
 
@@ -321,8 +359,9 @@ public class MainActivity extends Activity {
         textColorSpinner = spinner();
         textColorSpinner.setAdapter(simpleAdapter(LagSwitchService.COLOR_NAMES));
         textColorSpinner.setOnItemSelectedListener(new SimpleItemSelectedListener(position -> {
+            if (LagSwitchService.COLOR_NAMES[position].equals(prefs.getString("overlay_text_color", "White"))) return;
             prefs.edit().putString("overlay_text_color", LagSwitchService.COLOR_NAMES[position]).apply();
-            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+            sendServiceIfRunning(LagSwitchService.ACTION_STYLE);
         }));
         overlayCard.addView(textColorSpinner, matchWrap(dp(48), dp(8)));
 
@@ -333,7 +372,7 @@ public class MainActivity extends Activity {
         borderSeek.setOnSeekBarChangeListener(simpleSeek(progress -> {
             prefs.edit().putInt("overlay_border_width", progress).apply();
             overlayBorderLabel.setText("Border thickness: " + progress + "dp");
-            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+            sendServiceIfRunning(LagSwitchService.ACTION_STYLE);
         }));
         overlayCard.addView(borderSeek);
 
@@ -341,8 +380,9 @@ public class MainActivity extends Activity {
         borderColorSpinner = spinner();
         borderColorSpinner.setAdapter(simpleAdapter(LagSwitchService.COLOR_NAMES));
         borderColorSpinner.setOnItemSelectedListener(new SimpleItemSelectedListener(position -> {
+            if (LagSwitchService.COLOR_NAMES[position].equals(prefs.getString("overlay_border_color", "White"))) return;
             prefs.edit().putString("overlay_border_color", LagSwitchService.COLOR_NAMES[position]).apply();
-            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+            sendServiceIfRunning(LagSwitchService.ACTION_STYLE);
         }));
         overlayCard.addView(borderColorSpinner, matchWrap(dp(48), dp(8)));
 
@@ -351,8 +391,9 @@ public class MainActivity extends Activity {
         String[] positions = {"Top Center", "Top Left", "Top Right", "Bottom Center", "Bottom Left", "Bottom Right"};
         initialPositionSpinner.setAdapter(simpleAdapter(positions));
         initialPositionSpinner.setOnItemSelectedListener(new SimpleItemSelectedListener(position -> {
+            if (positions[position].equals(prefs.getString("overlay_initial_position", "Top Center"))) return;
             prefs.edit().putString("overlay_initial_position", positions[position]).remove("overlay_x").remove("overlay_y").apply();
-            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+            sendServiceIfRunning(LagSwitchService.ACTION_STYLE);
         }));
         overlayCard.addView(initialPositionSpinner, matchWrap(dp(48), dp(8)));
 
@@ -366,12 +407,14 @@ public class MainActivity extends Activity {
         onColorSpinner.setAdapter(simpleAdapter(colors));
         offColorSpinner.setAdapter(simpleAdapter(colors));
         onColorSpinner.setOnItemSelectedListener(new SimpleItemSelectedListener(position -> {
+            if (colors[position].equals(prefs.getString("overlay_on_color", "Green"))) return;
             prefs.edit().putString("overlay_on_color", colors[position]).apply();
-            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+            sendServiceIfRunning(LagSwitchService.ACTION_STYLE);
         }));
         offColorSpinner.setOnItemSelectedListener(new SimpleItemSelectedListener(position -> {
+            if (colors[position].equals(prefs.getString("overlay_off_color", "Red"))) return;
             prefs.edit().putString("overlay_off_color", colors[position]).apply();
-            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+            sendServiceIfRunning(LagSwitchService.ACTION_STYLE);
         }));
 
         TextView hint = text("Tap to toggle. Drag it anywhere unless frozen. Long-press it to open the floating quick editor without leaving your current app.", 13, MUTED);
@@ -385,6 +428,7 @@ public class MainActivity extends Activity {
         root.addView(infoCard, fullWidth(0));
 
         setContentView(scroll);
+        Insets.apply(scroll, root, 18, 32);
     }
 
     private void loadSettingsIntoUi() {
@@ -413,44 +457,85 @@ public class MainActivity extends Activity {
     }
 
     private void loadApps() {
-        apps.clear();
-        PackageManager pm = getPackageManager();
-        Drawable systemIcon;
-        try {
-            systemIcon = getDrawable(android.R.drawable.ic_menu_manage);
-        } catch (Exception e) {
-            systemIcon = null;
-        }
-        apps.add(new AppEntry("Whole System", "", systemIcon));
-        if (Build.VERSION.SDK_INT >= 33) {
-            List<ApplicationInfo> installed = pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0));
-            addInstalledApps(pm, installed);
-        } else {
-            addInstalledApps(pm, pm.getInstalledApplications(0));
-        }
-        Collections.sort(apps.subList(1, apps.size()), Comparator.comparing(a -> a.label.toLowerCase(Locale.ROOT)));
-        appSpinner.setAdapter(new AppSpinnerAdapter());
-        appSpinner.setOnItemSelectedListener(new SimpleItemSelectedListener(position -> {
-            AppEntry e = apps.get(position);
-            prefs.edit().putString("target_package", e.pkg).putString("target_label", e.label).apply();
-            sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
-        }));
-        selectSavedTarget();
+        int req = ++appReq;
+        appSpinner.setEnabled(false);
+        appWorker.execute(() -> {
+            List<AppEntry> found = new ArrayList<>();
+            PackageManager pm = getPackageManager();
+            found.add(new AppEntry("Whole System", "", null));
+            try {
+                List<ApplicationInfo> installed = pm.getInstalledApplications(0);
+                for (ApplicationInfo ai : installed) {
+                    if (Thread.currentThread().isInterrupted()) return;
+                    if (ai.packageName.equals(getPackageName())) continue;
+                    try {
+                        if (pm.getLaunchIntentForPackage(ai.packageName) == null) continue;
+                        found.add(new AppEntry(String.valueOf(pm.getApplicationLabel(ai)), ai.packageName, null));
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+                Collections.sort(found.subList(1, found.size()), Comparator.comparing(a -> a.label.toLowerCase(Locale.ROOT)));
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed() || req != appReq) return;
+                    String saved = prefs.getString("target_package", "");
+                    boolean exists = saved == null || saved.isEmpty();
+                    for (AppEntry entry : found) if (entry.pkg.equals(saved)) exists = true;
+                    if (!exists) found.add(1, new AppEntry(prefs.getString("target_label", saved) + " (saved target)", saved, null));
+                    appSpinner.setOnItemSelectedListener(null);
+                    apps.clear();
+                    apps.addAll(found);
+                    icons.evictAll();
+                    appSpinner.setAdapter(new AppSpinnerAdapter());
+                    selectSavedTarget();
+                    appSpinner.setOnItemSelectedListener(new SimpleItemSelectedListener(position -> {
+                        if (position < 0 || position >= apps.size()) return;
+                        AppEntry entry = apps.get(position);
+                        if (entry.pkg.equals(prefs.getString("target_package", ""))) return;
+                        prefs.edit().putString("target_package", entry.pkg).putString("target_label", entry.label).apply();
+                        Errors.event(this, "Target application changed");
+                        sendServiceIfRunning(LagSwitchService.ACTION_RELOAD);
+                    }));
+                    appSpinner.setEnabled(true);
+                });
+            } catch (RuntimeException e) {
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed() || req != appReq) return;
+                    appSpinner.setEnabled(true);
+                    Errors.report(this, "Could not read the app list. Try Refresh Apps.", e);
+                    updateStatus(prefs.getBoolean("runtime_requested", false),
+                            prefs.getBoolean("runtime_active", false), prefs.getBoolean("runtime_paused", false));
+                });
+            }
+        });
     }
 
-    private void addInstalledApps(PackageManager pm, List<ApplicationInfo> installed) {
-        for (ApplicationInfo ai : installed) {
-            if (ai.packageName.equals(getPackageName())) continue;
-            if (pm.getLaunchIntentForPackage(ai.packageName) == null) continue;
-            String label = String.valueOf(pm.getApplicationLabel(ai));
-            Drawable icon;
-            try {
-                icon = ai.loadIcon(pm);
-            } catch (Exception e) {
-                icon = null;
-            }
-            apps.add(new AppEntry(label, ai.packageName, icon));
+    private Drawable appIcon(AppEntry entry) {
+        Drawable cached = icons.get(entry.pkg);
+        if (cached != null) return cached;
+        try {
+            Drawable raw = entry.pkg.isEmpty() ? getDrawable(android.R.drawable.ic_menu_manage)
+                    : getPackageManager().getApplicationIcon(entry.pkg);
+            if (raw == null) return null;
+            int size = dp(38);
+            Bitmap bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bitmap);
+            raw.setBounds(0, 0, size, size);
+            raw.draw(canvas);
+            Drawable icon = new BitmapDrawable(getResources(), bitmap);
+            icons.put(entry.pkg, icon);
+            return icon;
+        } catch (PackageManager.NameNotFoundException | RuntimeException e) {
+            return getDrawable(android.R.drawable.sym_def_app_icon);
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        ++appReq;
+        appWorker.shutdownNow();
+        settings.removeCallbacksAndMessages(null);
+        icons.evictAll();
+        super.onDestroy();
     }
 
     private void selectSavedTarget() {
@@ -474,13 +559,25 @@ public class MainActivity extends Activity {
 
     private void requestToggle() {
         saveTargetSelection();
-        Intent prepare = VpnService.prepare(this);
-        if (prepare != null) {
-            pendingToggle = true;
-            startActivityForResult(prepare, REQ_VPN);
+        Errors.event(this, "Main button tapped");
+        if (prefs.getBoolean("runtime_requested", false)) {
+            sendService(LagSwitchService.ACTION_TOGGLE);
             return;
         }
-        sendService(LagSwitchService.ACTION_TOGGLE);
+        try {
+            Intent prepare = VpnService.prepare(this);
+            if (prepare != null) {
+                pendingToggle = true;
+                Errors.event(this, "Requesting VPN permission from main screen");
+                startActivityForResult(prepare, REQ_VPN);
+                return;
+            }
+            sendService(LagSwitchService.ACTION_TOGGLE);
+        } catch (RuntimeException e) {
+            pendingToggle = false;
+            Errors.report(this, "Android could not open VPN permission. Check this phone's VPN settings.", e);
+            updateStatus(false, false, false);
+        }
     }
 
     private void toggleOverlay() {
@@ -502,6 +599,11 @@ public class MainActivity extends Activity {
     }
 
     private void updateStatus(boolean requested, boolean active, boolean paused) {
+        String error = prefs.getString("last_error", "");
+        errorText.setText(error);
+        errorText.setVisibility(error == null || error.isEmpty() ? View.GONE : View.VISIBLE);
+        overlayButton.setText(prefs.getBoolean("overlay_enabled", false) && Settings.canDrawOverlays(this)
+                ? "Disable floating button" : "Enable floating button");
         if (!requested) {
             status.setText("Lag Switch Off");
             status.setTextColor(OFF);
@@ -522,13 +624,27 @@ public class MainActivity extends Activity {
     }
 
     private void sendService(String action) {
-        Intent intent = new Intent(this, LagSwitchService.class).setAction(action);
-        if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent); else startService(intent);
+        try {
+            Intent intent = new Intent(this, LagSwitchService.class).setAction(action);
+            startForegroundService(intent);
+        } catch (RuntimeException e) {
+            Errors.report(this, "Android blocked the service start. Keep the app open and try again.", e);
+            updateStatus(
+                    prefs.getBoolean("runtime_requested", false),
+                    prefs.getBoolean("runtime_active", false),
+                    prefs.getBoolean("runtime_paused", false));
+        }
     }
 
     private void sendServiceIfRunning(String action) {
+        if (loading) return;
         if (prefs.getBoolean("runtime_service", false) || prefs.getBoolean("overlay_enabled", false) || prefs.getBoolean("runtime_requested", false)) {
-            sendService(action);
+            if (LagSwitchService.ACTION_RELOAD.equals(action)) {
+                settings.removeCallbacks(reload);
+                settings.postDelayed(reload, 150L);
+            } else {
+                sendService(action);
+            }
         }
     }
 
@@ -649,7 +765,7 @@ public class MainActivity extends Activity {
 
             ImageView icon = new ImageView(MainActivity.this);
             icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            if (entry.icon != null) icon.setImageDrawable(entry.icon);
+            icon.setImageDrawable(appIcon(entry));
             LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(38), dp(38));
             iconLp.rightMargin = dp(12);
             row.addView(icon, iconLp);
